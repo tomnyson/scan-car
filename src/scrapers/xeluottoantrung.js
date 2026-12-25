@@ -8,15 +8,12 @@ const REQUEST_HEADERS = {
   'Accept-Language': 'vi,en;q=0.9'
 };
 const SOURCE_NAME = 'Xe Lướt Toàn Trung';
+const MAX_PAGES = 100;
+const PAGE_DELAY_MS = 300;
+const EMPTY_SPEC_VALUE = 'Chưa cập nhật';
 
 const cleanText = (value = '') => value.replace(/\s+/g, ' ').trim();
-const cleanMultiline = (value = '') =>
-  value
-    .replace(/\r?\n/g, '\n')
-    .split('\n')
-    .map((line) => cleanText(line))
-    .filter(Boolean)
-    .join('\n');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const absoluteUrl = (value = '') => {
   if (!value) return '';
   try {
@@ -38,9 +35,10 @@ function parseCarsFromDom($) {
     const link = absoluteUrl(slug);
     const brandInfo = inferBrand([slug, title]);
 
-    const imgNode = node.find('.img_sp img').first();
-    const image = imgNode.attr('data-lazy') || imgNode.attr('src') || '';
-    const thumbnail = absoluteUrl(image);
+    // Slide đầu tiên của carousel là bản clone của ảnh cuối, ảnh bìa là slide đang hiển thị
+    const currentImage = node.find('.img_sp [data-current="true"] img').first();
+    const imgNode = currentImage.length ? currentImage : node.find('.img_sp img').first();
+    const thumbnail = absoluteUrl(imgNode.attr('src') || '');
 
     const priceText = cleanText(node.find('.gia_sp b').text());
 
@@ -72,76 +70,57 @@ function parseCarsFromDom($) {
   return cars;
 }
 
-function parseTotalPages($) {
-  let maxPage = 1;
-  $('.pagination-home .page-link').each((_, element) => {
-    const node = $(element);
-    const textValue = cleanText(node.text());
-    const number = Number(textValue);
-    if (Number.isFinite(number)) {
-      maxPage = Math.max(maxPage, number);
-    }
-    const href = node.attr('href') || '';
-    const match = href.match(/[?&]p=(\d+)/i);
-    if (match) {
-      const pageFromHref = Number(match[1]);
-      if (Number.isFinite(pageFromHref)) {
-        maxPage = Math.max(maxPage, pageFromHref);
-      }
-    }
-  });
-  return maxPage;
+// Tổng số trang nằm trong payload Next.js nhúng ở HTML (dấu nháy bị escape nhiều lớp)
+function parseTotalPages(html) {
+  const match = html.match(/totalPages\D{1,20}(\d+)/);
+  return match ? Math.min(Number(match[1]), MAX_PAGES) : null;
 }
 
 async function fetchPage(page = 1) {
-  const url = page > 1 ? `${LIST_URL}?p=${page}` : LIST_URL;
+  const url = page > 1 ? `${LIST_URL}?page=${page}` : LIST_URL;
   const response = await fetch(url, { headers: REQUEST_HEADERS });
+  // Site trả 404 khi số trang vượt quá trang cuối
+  if (page > 1 && response.status === 404) {
+    return { cars: [], totalPages: null };
+  }
   if (!response.ok) {
     throw new Error(`Toàn Trung trả về mã lỗi ${response.status}`);
   }
 
   const html = await response.text();
-  const $ = cheerio.load(html);
-  const cars = parseCarsFromDom($);
-  const totalPages = page === 1 ? parseTotalPages($) : undefined;
-  return { cars, totalPages };
+  return { cars: parseCarsFromDom(cheerio.load(html)), totalPages: parseTotalPages(html) };
 }
 
 async function fetchXeLuotToanTrungCars() {
-  const results = [];
-  const seen = new Set();
-
   const firstPage = await fetchPage(1);
-  let totalPages = firstPage.totalPages || 1;
+  const lastPage = firstPage.totalPages || MAX_PAGES;
+  const carsById = new Map(firstPage.cars.map((car) => [car.id, car]));
 
-  firstPage.cars.forEach((car) => {
-    if (!seen.has(car.id)) {
-      results.push(car);
-      seen.add(car.id);
+  for (let page = 2; page <= lastPage; page++) {
+    await sleep(PAGE_DELAY_MS);
+    try {
+      const { cars } = await fetchPage(page);
+      const newCars = cars.filter((car) => !carsById.has(car.id));
+      // Không có xe mới: đã hết trang, hoặc site bỏ qua tham số và trả lại trang cũ
+      if (!newCars.length) break;
+      newCars.forEach((car) => carsById.set(car.id, car));
+    } catch (error) {
+      console.warn(`Không thể tải trang ${page} của Toàn Trung:`, error.message);
     }
-  });
-
-  for (let page = 2; page <= totalPages; page++) {
-    const { cars } = await fetchPage(page);
-    if (!cars.length) {
-      break;
-    }
-    cars.forEach((car) => {
-      if (!seen.has(car.id)) {
-        results.push(car);
-        seen.add(car.id);
-      }
-    });
   }
 
-  return results;
+  return [...carsById.values()];
 }
 
 function extractSummary($) {
   const summary = [];
   $('.right-pro-detail .mota ul li').each((_, li) => {
     const node = $(li);
-    const label = cleanText(node.find('img').attr('alt') || 'Thông tin');
+    // Site gắn alt "Biển số" cho icon của năm sản xuất
+    const label =
+      node.attr('data-detail-spec') === 'year'
+        ? 'Năm sản xuất'
+        : cleanText(node.find('img').attr('alt') || 'Thông tin');
     const clone = node.clone();
     clone.find('img').remove();
     const value = cleanText(clone.text());
@@ -152,76 +131,53 @@ function extractSummary($) {
   return summary;
 }
 
-function extractLabelValueList($, list) {
-  const items = [];
-  list.find('li').each((_, li) => {
-    const node = $(li);
-    const value = cleanText(node.find('b').text());
-    const clone = node.clone();
-    clone.find('b').remove();
-    clone.find('img').remove();
-    const label = cleanText(clone.text());
-    const fallbackValue = cleanText(
-      node
-        .clone()
-        .children('img')
-        .remove()
-        .end()
-        .text()
-    );
-    const finalValue = value || fallbackValue;
-    if (!label && !finalValue) return;
-    items.push({ label: label || 'Thông tin', value: finalValue || label });
-  });
-  return items;
+function extractItems($, nodes, labelSelector, valueSelector) {
+  return nodes
+    .map((_, element) => ({
+      label: cleanText($(element).find(labelSelector).text()),
+      value: cleanText($(element).find(valueSelector).text())
+    }))
+    .get()
+    .filter(({ label, value }) => label && value && value !== EMPTY_SPEC_VALUE);
 }
 
-function extractPrimarySections($) {
-  const sections = [];
-  $('.tongquan').each((_, element) => {
-    const section = $(element);
-    const title = cleanText(section.find('.title-main span').first().text());
-    const listItems = extractLabelValueList($, section.find('ul'));
-    if (listItems.length) {
-      sections.push({ title: title || 'Thông tin', items: listItems });
-    }
-  });
-  return sections;
+function extractSections($) {
+  const overview = {
+    title: cleanText($('.vehicle-detail-overview__header h2').first().text()) || 'Tổng quan về xe',
+    items: extractItems(
+      $,
+      $('.vehicle-detail-overview__item'),
+      '.vehicle-detail-overview__label',
+      '.vehicle-detail-overview__value'
+    )
+  };
+  const specGroups = $('.vehicle-specs-dialog__group')
+    .map((_, element) => ({
+      title: cleanText($(element).find('h3').first().text()) || 'Thông tin',
+      items: extractItems($, $(element).find('.vehicle-specs-dialog__item'), 'dt', 'dd')
+    }))
+    .get()
+    .filter((section) => section.items.length);
+  // Bảng thông số đã chứa toàn bộ mục tổng quan, chỉ dùng tổng quan khi thiếu bảng này
+  return specGroups.length ? specGroups : [overview].filter((section) => section.items.length);
 }
 
-function extractSpecSections($) {
-  const container = $('#tskt');
-  if (!container.length) return [];
-  const sections = [];
-  let current = null;
-
-  container.children().each((_, child) => {
-    const node = $(child);
-    if (node.is('p.td_ts')) {
-      if (current && current.items.length) {
-        sections.push(current);
-      }
-      current = { title: cleanText(node.text()), items: [] };
-      return;
-    }
-    if (node.is('ul') && current) {
-      const items = extractLabelValueList($, node);
-      if (items.length) {
-        current.items.push(...items);
-      }
-    }
-  });
-
-  if (current && current.items.length) {
-    sections.push(current);
-  }
-  return sections;
+function extractDescription($) {
+  const body = $('.vehicle-detail-description__body').first();
+  // Chỉ lấy block trong cùng để không lặp nội dung của <p> nằm trong <li>
+  const lines = body
+    .find('p, li, h3, h4')
+    .filter((_, element) => !$(element).find('p, li').length)
+    .map((_, element) => cleanText($(element).text()))
+    .get()
+    .filter(Boolean);
+  return lines.length ? lines.join('\n') : cleanText(body.text());
 }
 
 function extractGallery($) {
   const images = [];
   const seen = new Set();
-  $('.album_pro a.MagicZoom').each((_, anchor) => {
+  $('.album_pro .slick-slide:not(.slick-cloned) a.MagicZoom').each((_, anchor) => {
     const href = absoluteUrl($(anchor).attr('href'));
     if (href && !seen.has(href)) {
       seen.add(href);
@@ -254,9 +210,8 @@ async function fetchXeLuotToanTrungCarDetail(detailUrl) {
     cleanText($('h1.hidden-seoh').first().text());
   const priceText = cleanText($('.right-pro-detail .gia_sp b').first().text());
   const summary = extractSummary($);
-  const sections = [...extractPrimarySections($), ...extractSpecSections($)].filter(
-    (section) => section.title && section.items && section.items.length
-  );
+  const sections = extractSections($);
+  const branchNode = $('.dangky_ct a.c_chinhanh').first();
 
   const hotlineNode = $('.lienhe_ct a[href^="tel:"]').first();
   const hotlineLink = hotlineNode.attr('href') || '';
@@ -266,8 +221,8 @@ async function fetchXeLuotToanTrungCarDetail(detailUrl) {
     hotline,
     hotlineLink,
     zaloUrl: absoluteUrl($('.lienhe_ct a[href*="zalo.me"]').attr('href') || ''),
-    branchUrl: $('.dangky_ct a.c_laithu').attr('href') || '',
-    branchLabel: cleanText($('.dangky_ct a.c_laithu').text())
+    branchUrl: branchNode.attr('href') || '',
+    branchLabel: cleanText(branchNode.attr('title') || branchNode.text())
   };
 
   return {
@@ -278,7 +233,7 @@ async function fetchXeLuotToanTrungCarDetail(detailUrl) {
     priceText,
     summary,
     sections,
-    description: '',
+    description: extractDescription($),
     gallery: extractGallery($),
     contact,
     scrapedAt: new Date().toISOString()
