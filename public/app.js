@@ -2949,22 +2949,3 @@ if (sellCarForm) {
     }
   });
 }
-
-// Add "community" source to the source filters if community cars exist
-const addCommunitySourceFilter = () => {
-  const communitySource = { id: 'community', name: 'Cộng đồng' };
-  const exists = state.sources.some(s => s.id === 'community');
-  if (!exists && state.data.some(car => car.source === 'community')) {
-    state.sources.push(communitySource);
-    renderSourceFilters();
-  }
-};
-
-// Call when data is loaded
-const originalRefreshData = window.refreshData || refreshData;
-if (typeof refreshData === 'function') {
-  window.refreshData = async (force) => {
-    await originalRefreshData(force);
-    addCommunitySourceFilter();
-  };
-}
